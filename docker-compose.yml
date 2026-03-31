@@ -1,0 +1,37 @@
+version: "3.8"
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: autodoc-backend
+    container_name: autodoc_backend
+    restart: always
+    environment:
+      - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET}
+      - GITHUB_TOKEN=${GITHUB_TOKEN}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
+      - AUDIT_LOG_DIR=/app/data
+      - CHROMA_STORAGE_PATH=/app/chroma_db
+    volumes:
+      - autodoc_data:/app/data
+      - autodoc_chroma:/app/chroma_db
+    ports:
+      - "8000:8000"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: autodoc-frontend
+    container_name: autodoc_frontend
+    restart: always
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+
+volumes:
+  autodoc_data:
+  autodoc_chroma:
