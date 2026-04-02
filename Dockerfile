@@ -1,7 +1,7 @@
 # Base image
 FROM python:3.11-slim
 
-# Install system dependencies (needed for compiling some python packages and potentially git operations)
+# Install system dependencies
 RUN apt-get update && apt-get install -y \
     build-essential \
     git \
@@ -14,19 +14,22 @@ WORKDIR /app
 COPY pyproject.toml .
 COPY README.md .
 
-# Create a dummy src structure so that pip install . succeeds before copying the whole codebase
-# This optimizes Docker build caching
-RUN mkdir -p src/autodoc && touch src/autodoc/__init__.py
+# Create placeholder src structure with __version__ so the installed egg is valid
+RUN mkdir -p src/autodoc && \
+    echo '__version__ = "0.1.0"' > src/autodoc/__init__.py
+
 RUN pip install --no-cache-dir .
 
-# Copy the actual application code
+# Copy the actual application source (overwrites the placeholder __init__.py)
 COPY src ./src
 
 # Expose the API port
 EXPOSE 8000
 
-# Set environment variables for production
+# PYTHONPATH ensures our src/autodoc is found BEFORE any site-packages 'autodoc'
+# (e.g. Sphinx's autodoc extension) which would shadow our package.
 ENV PYTHONUNBUFFERED=1
+ENV PYTHONPATH=/app/src
 
-# Start the FastAPI server using Uvicorn
-CMD ["uvicorn", "src.autodoc.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# autodoc.main:app — correct because package is installed from src/
+CMD ["uvicorn", "autodoc.main:app", "--host", "0.0.0.0", "--port", "8000"]
