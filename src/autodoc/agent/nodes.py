@@ -112,7 +112,7 @@ async def classify_changes_node(state: AgentState) -> dict:
         response = await chat_completion(
             messages,
             temperature=0.1,
-            max_tokens=256,
+            max_tokens=1024,
             response_format={"type": "json_object"},
         )
         result = json.loads(response)

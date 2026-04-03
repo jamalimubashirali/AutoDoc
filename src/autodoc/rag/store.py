@@ -9,7 +9,15 @@ from __future__ import annotations
 
 import logging
 import math
+import sys
 from pathlib import Path
+
+# Override sqlite3 with pysqlite3 for ChromaDB compatibility in Docker (Linux)
+try:
+    __import__('pysqlite3')
+    sys.modules['sqlite3'] = sys.modules.pop('pysqlite3')
+except ImportError:
+    pass
 
 import chromadb
 from chromadb.config import Settings as ChromaSettings
