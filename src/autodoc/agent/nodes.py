@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 
 from autodoc.agent.state import AgentState, DocRewrite
 from autodoc.config import settings
@@ -19,6 +20,7 @@ from autodoc.parser.symbol_extractor import (
     find_affected_symbols,
     Symbol,
 )
+from autodoc.parser.generic_parser import extract_generic_symbols
 from autodoc.rag.retriever import build_retrieval_query, retrieve_relevant_docs
 from autodoc.rag.store import VectorStore
 
@@ -108,6 +110,16 @@ async def classify_changes_node(state: AgentState) -> dict:
         },
     ]
 
+    # ── 3. Force impact if bootstrapping (Sprint 6) ─────
+    is_bootstrapping = state.get("is_bootstrapping", False)
+    if is_bootstrapping:
+        logger.info("Forcing doc_impact=True for bootstrapping")
+        return {
+            "change_summary": "Initial project documentation bootstrapping.",
+            "change_type": "setup",
+            "doc_impact": True,
+        }
+
     try:
         response = await chat_completion(
             messages,
@@ -153,17 +165,31 @@ async def extract_symbols_node(state: AgentState) -> dict:
         if not diff_file.path.endswith(".py"):
             continue
 
-        # Reconstruct the added lines as source for AST parsing
-        # In a full implementation, we'd fetch the file content from GitHub
-        # For now, extract symbols from the diff hunks' added lines
-        added_source = "\n".join(
-            line for hunk in diff_file.hunks for line in hunk.added_lines
-        )
+        # Reconstruct or read the source for AST parsing (Sprint 6)
+        repo_path = state.get("repo_path")
+        file_content = ""
+        
+        if repo_path:
+            full_path = Path(repo_path) / diff_file.path
+            if full_path.exists():
+                file_content = full_path.read_text(errors="ignore")
+        
+        if not file_content:
+            # Fallback: extract symbols from the diff hunks' added lines
+            # Note: This is less accurate for finding parent classes/scopes
+            file_content = "\n".join(
+                line for hunk in diff_file.hunks for line in hunk.added_lines
+            )
 
-        if not added_source.strip():
+        if not file_content.strip():
             continue
 
-        symbols = extract_python_symbols(added_source, diff_file.path)
+        # Choose extractor (Sprint 6)
+        if diff_file.path.endswith(".py"):
+            symbols = extract_python_symbols(file_content, diff_file.path)
+        else:
+            symbols = extract_generic_symbols(file_content, diff_file.path)
+            
         all_symbols.extend(symbols)
 
         # Find symbols affected by changed lines
@@ -249,30 +275,46 @@ async def rewrite_docs_node(state: AgentState) -> dict:
         for d in retrieved_docs[:5]
     )
 
+    is_bootstrapping = state.get("is_bootstrapping", False)
+    if is_bootstrapping:
+        system_prompt = (
+            "You are a technical documentation architect. This is a NEW project "
+            "with zero existing documentation. Your task is to generate a "
+            "comprehensive documentation suite from scratch.\n\n"
+            "Respond with a JSON object containing a \"rewrites\" array. Focus on creating:\n"
+            "1. A high-quality README.md (project overview, installation, usage, architecture).\n"
+            "2. Initial API references for discovered symbols.\n\n"
+            'Each rewrite must have: "file_path", "section", "original" (set to ""), '
+            '"updated" (the full content of the new file), and "reason".\n\n'
+            "Respond with ONLY the JSON object, no markdown fences."
+        )
+        user_content = (
+            f"## Project Repository\n{state.get('repo')}\n\n"
+            f"## Discovered Code Symbols\n{symbol_desc}\n\n"
+            "The repository currently has NO documentation. Please generate the initial set."
+        )
+    else:
+        system_prompt = (
+            "You are a documentation updater. Given code changes and existing "
+            "documentation, propose specific documentation updates.\n\n"
+            "Respond with a JSON object containing a \"rewrites\" array. Each rewrite has:\n"
+            '- "file_path": the documentation file to update\n'
+            '- "section": which section of the doc to modify\n'
+            '- "original": the existing text to replace (or empty for new sections)\n'
+            '- "updated": the new text to insert\n'
+            '- "reason": brief explanation of why this change is needed\n\n'
+            "Keep rewrites minimal and precise. Only update what's necessary.\n"
+            "Respond with ONLY the JSON object, no markdown fences."
+        )
+        user_content = (
+            f"## Change Summary\n{change_summary}\n\n"
+            f"## Affected Code Symbols\n{symbol_desc}\n\n"
+            f"## Existing Documentation\n{doc_context}"
+        )
+
     messages = [
-        {
-            "role": "system",
-            "content": (
-                "You are a documentation updater. Given code changes and existing "
-                "documentation, propose specific documentation updates.\n\n"
-                "Respond with a JSON object containing a \"rewrites\" array. Each rewrite has:\n"
-                '- "file_path": the documentation file to update\n'
-                '- "section": which section of the doc to modify\n'
-                '- "original": the existing text to replace (or empty for new sections)\n'
-                '- "updated": the new text to insert\n'
-                '- "reason": brief explanation of why this change is needed\n\n'
-                "Keep rewrites minimal and precise. Only update what's necessary.\n"
-                "Respond with ONLY the JSON object, no markdown fences."
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                f"## Change Summary\n{change_summary}\n\n"
-                f"## Affected Code Symbols\n{symbol_desc}\n\n"
-                f"## Existing Documentation\n{doc_context}"
-            ),
-        },
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
     ]
 
     try:

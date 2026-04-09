@@ -22,6 +22,7 @@ except ImportError:
 import chromadb
 from chromadb.config import Settings as ChromaSettings
 
+from autodoc.config import settings
 from autodoc.rag.chunker import DocChunk
 
 logger = logging.getLogger(__name__)
@@ -36,8 +37,9 @@ class VectorStore:
     def __init__(
         self,
         collection_name: str = DEFAULT_COLLECTION,
-        persist_directory: str = DEFAULT_PERSIST_DIR,
+        persist_directory: str | None = None,
     ):
+        persist_directory = persist_directory or settings.chroma_storage_path
         self._persist_dir = persist_directory
         Path(persist_directory).mkdir(parents=True, exist_ok=True)
 

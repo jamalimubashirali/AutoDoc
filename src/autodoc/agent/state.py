@@ -39,6 +39,8 @@ class AgentState(TypedDict, total=False):
     commit_messages: list[str]         # Commit messages in the push
     changed_files: list[str]           # All changed file paths
     github_token: str                  # PAT for API calls
+    repo_path: str                     # Local file path to repo root (Sprint 6)
+    is_bootstrapping: bool             # Flag for proactive docs generation (Sprint 6)
 
     # ── Diff fetch ──────────────────────────────────────
     diff_files: list[DiffFile]         # Parsed diff objects

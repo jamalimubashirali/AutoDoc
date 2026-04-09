@@ -116,13 +116,21 @@ def get_graph():
 
 
 # ── Convenience entry point ─────────────────────────────
-async def run_agent(event: GitHubPushEvent) -> AgentState:
+async def run_agent(
+    event: GitHubPushEvent, 
+    repo_path: str = "",
+    is_bootstrapping: bool = False
+) -> AgentState:
     """Run the full agent pipeline for a push event.
 
     Parameters
     ----------
     event : GitHubPushEvent
         The parsed webhook push event.
+    repo_path : str
+        Local file path to repo root.
+    is_bootstrapping : bool
+        If True, the agent should proactively generate missing docs.
 
     Returns
     -------
@@ -139,6 +147,8 @@ async def run_agent(event: GitHubPushEvent) -> AgentState:
         "commit_messages": [c.message for c in event.commits],
         "changed_files": event.all_changed_files,
         "github_token": settings.github_token,
+        "repo_path": repo_path,
+        "is_bootstrapping": is_bootstrapping,
     }
 
     logger.info(

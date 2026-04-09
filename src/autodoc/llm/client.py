@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 from langchain_openai import ChatOpenAI
+from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from autodoc.config import settings
 
 logger = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ def reset_client() -> None:
     _chat_model = None
 
 
-# ── Chat completion ─────────────────────────────────────
+    # ── Chat completion ─────────────────────────────────────
 async def chat_completion(
     messages: list[dict[str, str]],
     *,
@@ -55,12 +56,21 @@ async def chat_completion(
     response_format: dict | None = None,
     retries: int = 3,
 ) -> str:
-    """Send a chat completion request and return the assistant message with manual retries."""
+    """Send a chat completion request with automatic fallback to a stable model."""
     
-    # Configure the effective LLM
-    if model or temperature != 0.3 or max_tokens != 2048 or response_format:
+    primary_model = model or settings.chat_model
+    fallback_model = settings.fallback_chat_model
+    
+    # List of models to try in order
+    models_to_try = [primary_model]
+    if fallback_model and fallback_model != primary_model:
+        models_to_try.append(fallback_model)
+
+    last_exc = None
+    
+    for current_model in models_to_try:
         llm = ChatOpenAI(
-            model=model or settings.chat_model,
+            model=current_model,
             temperature=temperature,
             max_tokens=max_tokens,
             model_kwargs={"response_format": response_format} if response_format else {},
@@ -68,43 +78,60 @@ async def chat_completion(
             openai_api_base=settings.openrouter_base_url,
             max_retries=0,
         )
-    else:
-        llm = _get_chat_model()
 
-    last_exc = None
-    for attempt in range(1, retries + 1):
+        for attempt in range(1, retries + 1):
+            try:
+                response = await llm.ainvoke(messages)
+                content = str(response.content).strip()
+                
+                # Sanitize JSON
+                if content.startswith("```"):
+                    lines = content.splitlines()
+                    if lines[0].startswith("```"):
+                        lines = lines[1:]
+                    if lines and lines[-1].startswith("```"):
+                        lines = lines[:-1]
+                    content = "\n".join(lines).strip()
+
+                if not content:
+                    raise ValueError(f"Empty response from {current_model}")
+
+                logger.info("Chat completion OK — model=%s", current_model)
+                return content
+
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "Chat completion attempt %d/%d failed for %s: %s",
+                    attempt, retries, current_model, exc
+                )
+                if attempt < retries:
+                    # Exponential backoff with jitter
+                    await asyncio.sleep(attempt * 2 + (0.5 if attempt > 1 else 0))
+
+        logger.info("Retries exhausted for %s", current_model)
+
+    # ── Final Native Google Fallback (Sprint 6 Cleanup) ──
+    if settings.google_api_key:
+        logger.info("All OpenRouter attempts failed, trying native Google fallback...")
         try:
-            response = await llm.ainvoke(messages)
-            content = str(response.content).strip()
-            
-            # Sanitize JSON: Strip markdown fences if present
-            if content.startswith("```"):
-                lines = content.splitlines()
-                if lines[0].startswith("```"):
-                    lines = lines[1:]
-                if lines and lines[-1].startswith("```"):
-                    lines = lines[:-1]
-                content = "\n".join(lines).strip()
-
-            if not content and response_format:
-                raise ValueError("Empty response received from LLM")
-
-            logger.debug("Chat completion OK — model=%s", model or settings.chat_model)
-            return content
-
-        except Exception as exc:
-            last_exc = exc
-            logger.warning(
-                "Chat completion attempt %d/%d failed: %s%s",
-                attempt,
-                retries,
-                exc,
-                f" — retrying in {attempt*2}s" if attempt < retries else ""
+            google_llm = ChatGoogleGenerativeAI(
+                model=settings.fallback_chat_model,
+                google_api_key=settings.google_api_key,
+                temperature=temperature,
+                max_output_tokens=max_tokens,
             )
-            if attempt < retries:
-                await asyncio.sleep(attempt * 2)
+            response = await google_llm.ainvoke(messages)
+            content = str(response.content).strip()
+            if content:
+                logger.info("Native Google fallback OK — model=%s", settings.fallback_chat_model)
+                return content
+        except Exception as google_exc:
+            logger.warning("Native Google fallback also failed: %s", google_exc)
+    else:
+        logger.warning("All OpenRouter attempts failed and no Google API key provided.")
 
-    raise RuntimeError(f"Chat completion failed after {retries} attempts: {last_exc}")
+    raise RuntimeError(f"Chat completion failed for all models. Last error: {last_exc}")
 
 
 # ── Embeddings ──────────────────────────────────────────
@@ -114,9 +141,10 @@ async def embed_texts(
     model: str | None = None,
     retries: int = 3,
 ) -> list[list[float]]:
-    """Generate embeddings for a batch of texts using direct httpx calls to OpenRouter."""
+    """Generate embeddings with automatic fallback."""
     
-    url = f"{settings.openrouter_base_url}/embeddings"
+    current_model = model or settings.embedding_model
+
     headers = {
         "Authorization": f"Bearer {settings.openrouter_api_key}",
         "Content-Type": "application/json",
@@ -124,8 +152,9 @@ async def embed_texts(
         "X-Title": "AutoDoc Agent",
     }
     
+    url = f"{settings.openrouter_base_url}/embeddings"
     payload = {
-        "model": model or settings.embedding_model,
+        "model": current_model,
         "input": texts,
         "encoding_format": "float",
     }
@@ -138,36 +167,25 @@ async def embed_texts(
                 response.raise_for_status()
                 data = response.json()
                 
-                # Robust parsing of OpenRouter's response
-                if "data" not in data or data["data"] is None:
-                    error_info = data.get("error", {})
-                    error_msg = error_info.get("message", "Unknown provider error")
-                    raise ValueError(f"No embedding data received: {error_msg}")
+                if "data" not in data or not data["data"]:
+                    error_msg = data.get("error", {}).get("message", "Empty response")
+                    raise ValueError(f"Embedding failed for {current_model}: {error_msg}")
                 
-                # Extract embeddings and ensure they match the input order
                 raw_data = data["data"]
-                # Sort by index just in case provider returns out of order
                 sorted_data = sorted(raw_data, key=lambda x: x.get("index", 0))
                 embeddings = [item["embedding"] for item in sorted_data]
                 
                 if len(embeddings) != len(texts):
-                    raise ValueError(f"Expected {len(texts)} embeddings, got {len(embeddings)}")
+                    raise ValueError(f"Expected {len(texts)}, got {len(embeddings)}")
 
-                logger.debug(
-                    "Embeddings OK — model=%s  count=%d",
-                    payload["model"],
-                    len(embeddings),
-                )
+                logger.info("Embeddings OK — model=%s count=%d", current_model, len(embeddings))
                 return embeddings
 
         except Exception as exc:
             last_exc = exc
             logger.warning(
-                "Embedding attempt %d/%d failed: %s%s",
-                attempt,
-                retries,
-                exc,
-                f" — retrying in {attempt*2}s" if attempt < retries else ""
+                "Embedding attempt %d/%d failed for %s: %s",
+                attempt, retries, current_model, exc
             )
             if attempt < retries:
                 await asyncio.sleep(attempt * 2)

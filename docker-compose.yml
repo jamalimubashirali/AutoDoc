@@ -14,9 +14,11 @@ services:
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
       - AUDIT_LOG_DIR=/app/data
       - CHROMA_STORAGE_PATH=/app/chroma_db
+      - REPOS_CACHE_DIR=/app/repos
     volumes:
       - autodoc_data:/app/data
       - autodoc_chroma:/app/chroma_db
+      - autodoc_repos:/app/repos
     ports:
       - "8000:8000"
 
@@ -47,3 +49,4 @@ services:
 volumes:
   autodoc_data:
   autodoc_chroma:
+  autodoc_repos:

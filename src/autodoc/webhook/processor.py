@@ -12,7 +12,10 @@ import logging
 from autodoc.utils.audit import AuditLogger
 from autodoc.utils.idempotency import IdempotencyGuard
 from autodoc.utils.queue import EventQueue
+from autodoc.utils.repository import ensure_local_repo
 from autodoc.webhook.models import GitHubPushEvent
+from autodoc.rag.store import VectorStore
+from autodoc.rag.indexer import index_repository, delta_index
 
 logger = logging.getLogger(__name__)
 
@@ -56,24 +59,63 @@ async def _handle_push_event(event: GitHubPushEvent) -> None:
     """Process a single push event via the LangGraph agent pipeline."""
     from autodoc.agent.graph import run_agent
 
-    repo = event.repository.full_name
+    repo_full_name = event.repository.full_name
     sha = event.after
 
-    # ── Idempotency check ───────────────────────────────
-    if _idempotency.is_duplicate(repo, sha):
-        logger.info("Skipping duplicate event: %s @ %s", repo, sha[:7])
+    # ── 1. Ensure Local Repository (Sprint 6) ───────────
+    try:
+        repo_path = await ensure_local_repo(repo_full_name, event.repository.clone_url)
+    except Exception as exc:
+        logger.error("Failed to setup repository %s: %s", repo_full_name, exc)
         return
-    _idempotency.mark_processed(repo, sha)
+
+    # ── 2. One-time setup / Indexing (Sprint 6) ─────────
+    # Use repo-specific collection for isolation (Sprint 6 Fix)
+    collection_name = repo_full_name.replace("/", "_").replace(".", "_")
+    if len(collection_name) > 63:
+        collection_name = collection_name[:63]
+    
+    store = VectorStore(collection_name=collection_name)
+    repo_indexed = store.count > 0
+    
+    if not repo_indexed:
+        logger.info("Initializing first-time scan for %s (collection: %s) …", repo_full_name, collection_name)
+        await index_repository(str(repo_path), store)
+    
+    # ── 3. Detect Proactive Bootstrapping (Sprint 6) ────
+    # Check if there's any documentation in the local repository.
+    # Exclude dotfiles and common non-doc folders.
+    md_files = [f for f in repo_path.rglob("*.md") if ".github" not in str(f) and "node_modules" not in str(f)]
+    # We trigger bootstrapping if NO README.md exists in root OR zero docs total
+    has_readme = (repo_path / "README.md").exists() or (repo_path / "readme.md").exists()
+    is_bootstrapping = not has_readme or len(md_files) == 0
+    
+    if is_bootstrapping:
+        logger.info("Missing README or documentation — triggering proactive bootstrapping for %s", repo_full_name)
+
+    # ── 4. Delta Indexing ───────────────────────────────
+    # Update index for changed files in this push
+    await delta_index(event.all_changed_files, str(repo_path), store)
+
+    # ── Idempotency check ───────────────────────────────
+    if _idempotency.is_duplicate(repo_full_name, sha):
+        logger.info("Skipping duplicate event: %s @ %s", repo_full_name, sha[:7])
+        return
+    _idempotency.mark_processed(repo_full_name, sha)
 
     logger.info("=" * 60)
     logger.info("PROCESSING PUSH EVENT")
-    logger.info("  Repo    : %s", repo)
+    logger.info("  Repo    : %s", repo_full_name)
     logger.info("  Branch  : %s", event.branch)
     logger.info("  Commit  : %s", sha)
     logger.info("  Author  : %s", event.sender.login)
     logger.info("  Files   : %s", event.all_changed_files)
 
-    result = await run_agent(event)
+    result = await run_agent(
+        event, 
+        repo_path=str(repo_path),
+        is_bootstrapping=is_bootstrapping
+    )
 
     # ── Log results ─────────────────────────────────────
     change_type = result.get("change_type", "unknown")
@@ -109,7 +151,7 @@ async def _handle_push_event(event: GitHubPushEvent) -> None:
 
     # ── Audit log ───────────────────────────────────────
     _audit.log(
-        repo=repo,
+        repo=repo_full_name,
         sha=sha,
         change_type=change_type,
         rewrites_count=len(rewrites),

@@ -35,9 +35,24 @@ class Settings(BaseSettings):
         description="Embedding model identifier",
     )
 
+    # ── Fallback (Google) ──────────────────────────────
+    google_api_key: str = Field(default="", description="Optional Google API key for native fallback")
+    fallback_chat_model: str = Field(
+        default="gemini-2.5-flash",
+        description="Fallback chat model (native)",
+    )
+
     # ── Application ────────────────────────────────────
     log_level: str = Field(default="INFO", description="Logging level")
     environment: str = Field(default="development", description="Runtime environment")
+    chroma_storage_path: str = Field(
+        default="./chroma_data",
+        description="Path to persistent ChromaDB storage",
+    )
+    repos_cache_dir: str = Field(
+        default="./repos",
+        description="Local directory to cache cloned repositories",
+    )
     auto_merge_threshold: float = Field(
         default=0.85,
         ge=0.0,

@@ -18,6 +18,7 @@ class Repository(BaseModel):
 
     full_name: str = Field(..., description="owner/repo format")
     html_url: str = Field(..., description="Browser URL of the repository")
+    clone_url: str = Field(..., description="HTTPS clone URL")
     default_branch: str = Field(default="main", description="Default branch name")
 
     model_config = {"extra": "ignore"}
